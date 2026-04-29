@@ -1,0 +1,225 @@
+version: '3.8'
+
+# ─────────────────────────────────────────────
+#  Smart City Monitoring System — Infrastructure
+# ─────────────────────────────────────────────
+
+networks:
+  smartcity-net:
+    driver: bridge
+
+volumes:
+  zookeeper-data:
+  zookeeper-logs:
+  kafka-data:
+  postgres-data:
+  influxdb-data:
+  influxdb-config:
+  grafana-data:
+services:
+
+  # ──────────────────────────────
+  #  Zookeeper (requis par Kafka)
+  # ──────────────────────────────
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: smartcity-zookeeper
+    restart: unless-stopped
+    networks:
+      - smartcity-net
+    ports:
+      - "2181:2181"
+    volumes:
+      - zookeeper-data:/var/lib/zookeeper/data
+      - zookeeper-logs:/var/lib/zookeeper/log
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      ZOOKEEPER_SYNC_LIMIT: 2
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo ruok | nc localhost 2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ──────────────────────────────
+  #  Apache Kafka
+  # ──────────────────────────────
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: smartcity-kafka
+    restart: unless-stopped
+    networks:
+      - smartcity-net
+    ports:
+      - "9092:9092"       # Accès depuis l'hôte (application Java)
+      - "29092:29092"     # Accès interne entre containers
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_RETENTION_HOURS: 168        # 7 jours
+      KAFKA_LOG_SEGMENT_BYTES: 1073741824
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+
+  # ──────────────────────────────
+  #  Kafka UI (optionnel mais utile)
+  # ──────────────────────────────
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: smartcity-kafka-ui
+    restart: unless-stopped
+    networks:
+      - smartcity-net
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: smartcity-cluster
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  # ──────────────────────────────
+  #  Kafka Topics Init
+  #  Crée les topics au démarrage
+  # ──────────────────────────────
+  kafka-init:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: smartcity-kafka-init
+    networks:
+      - smartcity-net
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command: |
+      "
+      echo 'Création des topics Kafka...'
+
+      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists \
+        --topic raw-sensors \
+        --partitions 3 \
+        --replication-factor 1 \
+        --config retention.ms=604800000
+
+      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists \
+        --topic processed-events \
+        --partitions 3 \
+        --replication-factor 1 \
+        --config retention.ms=604800000
+
+      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists \
+        --topic alerts \
+        --partitions 1 \
+        --replication-factor 1 \
+        --config retention.ms=2592000000
+
+      echo 'Topics créés avec succès :'
+      kafka-topics --bootstrap-server kafka:29092 --list
+      "
+    restart: on-failure
+
+  # ──────────────────────────────
+  #  PostgreSQL
+  # ──────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    container_name: smartcity-postgres
+    restart: unless-stopped
+    networks:
+      - smartcity-net
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./init-scripts/postgres:/docker-entrypoint-initdb.d   # Scripts SQL init
+    environment:
+      POSTGRES_DB: smartcity
+      POSTGRES_USER: smartcity_user
+      POSTGRES_PASSWORD: smartcity_pass
+      PGDATA: /var/lib/postgresql/data/pgdata
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U smartcity_user -d smartcity"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ──────────────────────────────
+  #  InfluxDB
+  # ──────────────────────────────
+  influxdb:
+    image: influxdb:2.7-alpine
+    container_name: smartcity-influxdb
+    restart: unless-stopped
+    networks:
+      - smartcity-net
+    ports:
+      - "8086:8086"
+    volumes:
+      - influxdb-data:/var/lib/influxdb2
+      - influxdb-config:/etc/influxdb2
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: admin
+      DOCKER_INFLUXDB_INIT_PASSWORD: smartcity_influx_pass
+      DOCKER_INFLUXDB_INIT_ORG: smartcity-org
+      DOCKER_INFLUXDB_INIT_BUCKET: smartcity
+      DOCKER_INFLUXDB_INIT_RETENTION: 30d
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: smartcity-influx-token-dev
+    healthcheck:
+      test: ["CMD", "influx", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ──────────────────────────────
+  #  Grafana
+  # ──────────────────────────────
+  grafana:
+    image: grafana/grafana:10.2.0
+    container_name: smartcity-grafana
+    restart: unless-stopped
+    networks:
+      - smartcity-net
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning   # Datasources & dashboards
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: smartcity_grafana_pass
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_INSTALL_PLUGINS: "grafana-clock-panel,grafana-simple-json-datasource"
+      # Connexion à InfluxDB
+      GF_INFLUXDB_URL: http://influxdb:8086
+      GF_INFLUXDB_TOKEN: smartcity-influx-token-dev
+      GF_INFLUXDB_ORG: smartcity-org
+      GF_INFLUXDB_BUCKET: smartcity
+    depends_on:
+      influxdb:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+  # 6. Redis (cache état des capteurs)
+  redis:
+    image: redis:7.2
+    ports:
+      - "6379:6379"

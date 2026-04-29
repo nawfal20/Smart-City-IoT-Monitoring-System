@@ -1,0 +1,16 @@
+apiVersion: 1
+
+datasources:
+  - name: InfluxDB
+    type: influxdb
+    uid: influxdb-smartcity
+    access: proxy
+    url: http://influxdb:8086
+    jsonData:
+      version: Flux
+      organization: smartcity-org
+      defaultBucket: smartcity
+    secureJsonData:
+      token: smartcity-influx-token-dev
+    isDefault: true
+    editable: true
