@@ -1,0 +1,5 @@
+com\iot\sensor\SimulatorApp.class
+com\iot\sensor\Sensor.class
+com\iot\sensor\CO2Sensor.class
+com\iot\sensor\KafkaSender.class
+com\iot\sensor\TemperatureSensor.class
